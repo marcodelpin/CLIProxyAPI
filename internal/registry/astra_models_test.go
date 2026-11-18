@@ -22,7 +22,7 @@ func TestEmbeddedCodexCatalogsIncludeAstraAndSol(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, models := range [][]*ModelInfo{tc.embedded, tc.get()} {
-				for _, id := range []string{"gpt-6-astra", "gpt-5.6-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"} {
+				for _, id := range []string{"gpt-6-astra", "gpt-5.6-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"} {
 					var found *ModelInfo
 					for _, model := range models {
 						if model != nil && model.ID == id {
@@ -66,7 +66,7 @@ func TestEmbeddedCodexClientCatalogIncludesAstraUltraAndSol(t *testing.T) {
 	if err := json.Unmarshal(embeddedCodexClientModelsJSON, &catalog); err != nil {
 		t.Fatalf("decode embedded Codex client models: %v", err)
 	}
-	for _, id := range []string{"gpt-6-astra", "gpt-5.6-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"} {
+	for _, id := range []string{"gpt-6-astra", "gpt-5.6-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"} {
 		found := false
 		for _, model := range catalog.Models {
 			if model.Slug != id {
@@ -77,8 +77,13 @@ func TestEmbeddedCodexClientCatalogIncludesAstraUltraAndSol(t *testing.T) {
 			for _, level := range model.SupportedReasoningLevels {
 				levels = append(levels, level.Effort)
 			}
-			if !slices.Contains(levels, "ultra") {
-				t.Errorf("model %q levels = %v, want ultra", id, levels)
+			// Upstream lists gpt-6-luna without ultra; it must still offer low.
+			want := "ultra"
+			if id == "gpt-6-luna" {
+				want = "low"
+			}
+			if !slices.Contains(levels, want) {
+				t.Errorf("model %q levels = %v, want %s", id, levels, want)
 			}
 		}
 		if !found {
