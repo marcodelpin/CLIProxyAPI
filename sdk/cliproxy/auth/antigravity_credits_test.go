@@ -2,27 +2,37 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
-	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	homekv "github.com/router-for-me/CLIProxyAPI/v7/internal/home"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
 
 type antigravityCreditsFallbackExecutor struct {
-	streamCreditsRequested []bool
+	executeCreditsRequested []bool
+	streamCreditsRequested  []bool
 }
 
 func (e *antigravityCreditsFallbackExecutor) Identifier() string { return "antigravity" }
 
-func (e *antigravityCreditsFallbackExecutor) Execute(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusNotImplemented, Message: "Execute not implemented"}
+func (e *antigravityCreditsFallbackExecutor) Execute(ctx context.Context, _ *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	creditsRequested := AntigravityCreditsRequested(ctx)
+	e.executeCreditsRequested = append(e.executeCreditsRequested, creditsRequested)
+	if !creditsRequested {
+		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
+	}
+	return cliproxyexecutor.Response{
+		Payload: []byte("credits fallback"),
+		Headers: http.Header{"X-Credits": {req.Model}},
+	}, nil
 }
 
 func (e *antigravityCreditsFallbackExecutor) ExecuteStream(ctx context.Context, _ *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
@@ -30,7 +40,7 @@ func (e *antigravityCreditsFallbackExecutor) ExecuteStream(ctx context.Context, 
 	e.streamCreditsRequested = append(e.streamCreditsRequested, creditsRequested)
 	ch := make(chan cliproxyexecutor.StreamChunk, 1)
 	if !creditsRequested {
-		ch <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}}
+		ch <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}}
 		close(ch)
 		return &cliproxyexecutor.StreamResult{Headers: http.Header{"X-Initial": {req.Model}}, Chunks: ch}, nil
 	}
@@ -231,7 +241,7 @@ func TestIsAuthBlockedForModel_ClaudeWithCreditsStillBlockedDuringCooldown(t *te
 		Known:     true,
 		Available: true,
 		UpdatedAt: time.Now(),
-	})
+	}, auth.RegistrationEpoch)
 
 	blocked, reason, _ := isAuthBlockedForModel(auth, "claude-sonnet-4-6", time.Now())
 	if !blocked || reason != blockReasonCooldown {
@@ -259,10 +269,386 @@ func TestIsAuthBlockedForModel_KeepsGeminiBlockedWithoutCreditsBypass(t *testing
 		Known:     true,
 		Available: true,
 		UpdatedAt: time.Now(),
-	})
+	}, auth.RegistrationEpoch)
 
 	blocked, reason, _ := isAuthBlockedForModel(auth, "gemini-3-flash", time.Now())
 	if !blocked || reason != blockReasonCooldown {
 		t.Fatalf("expected gemini model to remain blocked, got blocked=%v reason=%v", blocked, reason)
 	}
+}
+
+func TestManagerExecuteAndStream_ExpiredNegativeCreditsHintDoesNotBypassModelCooldown(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "execute"
+		if stream {
+			name = "execute_stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			authID := "ag-expired-negative-hint-" + name
+			const model = "claude-sonnet-4-6"
+			executor := &antigravityCreditsFallbackExecutor{}
+			manager := NewManager(nil, nil, nil)
+			manager.SetConfig(&internalconfig.Config{
+				QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
+			})
+			manager.RegisterExecutor(executor)
+			registry.GetGlobalRegistry().RegisterClient(authID, "antigravity", []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() {
+				registry.GetGlobalRegistry().UnregisterClient(authID)
+				SetAntigravityCreditsHint(authID, AntigravityCreditsHint{})
+			})
+
+			cooldownUntil := time.Now().Add(30 * time.Minute)
+			if _, errRegister := manager.Register(context.Background(), &Auth{
+				ID:       authID,
+				Provider: "antigravity",
+				ModelStates: map[string]*ModelState{
+					model: {
+						Unavailable:    true,
+						NextRetryAfter: cooldownUntil,
+						Quota: QuotaState{
+							Exceeded:      true,
+							NextRecoverAt: cooldownUntil,
+						},
+					},
+				},
+			}); errRegister != nil {
+				t.Fatalf("register auth: %v", errRegister)
+			}
+
+			// Fresh negative hint must still suppress credits fallback while model is in cooldown.
+			registered, errGet := manager.GetByID(authID)
+			if !errGet {
+				t.Fatal("registered auth not found")
+			}
+			SetAntigravityCreditsHint(authID, AntigravityCreditsHint{
+				Known:     true,
+				Available: false,
+				UpdatedAt: time.Now(),
+			}, registered.RegistrationEpoch)
+			if stream {
+				if _, errStream := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); errStream == nil {
+					t.Fatal("ExecuteStream() succeeded with fresh negative credits hint, want cooldown error")
+				}
+			} else {
+				if _, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); errExec == nil {
+					t.Fatal("Execute() succeeded with fresh negative credits hint, want cooldown error")
+				}
+			}
+			if len(executor.executeCreditsRequested) != 0 || len(executor.streamCreditsRequested) != 0 {
+				t.Fatalf("executor calls during fresh negative hint = (%d, %d), want (0, 0)", len(executor.executeCreditsRequested), len(executor.streamCreditsRequested))
+			}
+
+			// An expired balance hint does not lift an active model cooldown.
+			SetAntigravityCreditsHint(authID, AntigravityCreditsHint{
+				Known:     true,
+				Available: false,
+				UpdatedAt: time.Now().Add(-AntigravityCreditsHintRefreshInterval - time.Second),
+			}, registered.RegistrationEpoch)
+
+			var errRun error
+			if stream {
+				_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			} else {
+				_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			}
+			var cooldown *modelCooldownError
+			if !errors.As(errRun, &cooldown) {
+				t.Errorf("error after hint expiry = %v, want model cooldown", errRun)
+			}
+			if len(executor.executeCreditsRequested) != 0 || len(executor.streamCreditsRequested) != 0 {
+				t.Errorf("executor calls after hint expiry = (%d, %d), want none", len(executor.executeCreditsRequested), len(executor.streamCreditsRequested))
+			}
+		})
+	}
+}
+
+func TestClearAntigravityCreditsUnavailableHintForAuth(t *testing.T) {
+	auth := &Auth{
+		ID:                fmt.Sprintf("ag-clear-hint-%d", time.Now().UnixNano()),
+		Provider:          "antigravity",
+		RegistrationEpoch: 1,
+	}
+	t.Cleanup(func() {
+		SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{})
+	})
+
+	// Preserve available hints even when clearFresh is true.
+	SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{
+		Known:           true,
+		Available:       true,
+		CreditAmount:    2516,
+		MinCreditAmount: 50,
+		PaidTierID:      "tier-1",
+		UpdatedAt:       time.Now(),
+	})
+	ClearAntigravityCreditsUnavailableHintForAuth(auth, true)
+	hint, ok := GetAntigravityCreditsHintForAuth(auth)
+	if !ok || !hint.Known || !hint.Available || hint.CreditAmount != 2516 {
+		t.Fatalf("after clearing with available hint = %#v (ok=%v), want Known=true Available=true CreditAmount=2516", hint, ok)
+	}
+
+	// Preserve fresh unavailable hints when clearFresh is false.
+	SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{
+		Known:     true,
+		Available: false,
+		UpdatedAt: time.Now(),
+	})
+	ClearAntigravityCreditsUnavailableHintForAuth(auth, false)
+	hint, ok = GetAntigravityCreditsHintForAuth(auth)
+	if !ok || !hint.Known || hint.Available {
+		t.Fatalf("after clearFresh=false on fresh unavailable hint = %#v (ok=%v), want Known=true Available=false", hint, ok)
+	}
+
+	// Clear fresh unavailable hints when clearFresh is true.
+	ClearAntigravityCreditsUnavailableHintForAuth(auth, true)
+	hint, ok = GetAntigravityCreditsHintForAuth(auth)
+	if !ok || hint.Known || hint.Available {
+		t.Fatalf("after clearFresh=true on fresh unavailable hint = %#v (ok=%v), want Known=false Available=false", hint, ok)
+	}
+
+	// Clear expired unavailable hints even when clearFresh is false.
+	SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{
+		Known:     true,
+		Available: false,
+		UpdatedAt: time.Now().Add(-AntigravityCreditsHintRefreshInterval - time.Second),
+	})
+	ClearAntigravityCreditsUnavailableHintForAuth(auth, false)
+	hint, ok = GetAntigravityCreditsHintForAuth(auth)
+	if !ok || hint.Known || hint.Available {
+		t.Fatalf("after clearFresh=false on stale unavailable hint = %#v (ok=%v), want Known=false Available=false", hint, ok)
+	}
+}
+
+func TestAntigravityCreditsAnthropicAliasModels(t *testing.T) {
+	auth := &Auth{
+		ID:                "ag-anthropic-alias-credits",
+		Provider:          "antigravity",
+		Status:            StatusActive,
+		RegistrationEpoch: 1,
+	}
+	SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{
+		Known:     true,
+		Available: true,
+		UpdatedAt: time.Now(),
+	})
+	t.Cleanup(func() {
+		SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{})
+	})
+
+	for _, model := range []string{"claude-sonnet-5-5", "fable-1-high", "opus-4-6", "sonnet-4-6", "haiku-4-5", "anthropic/custom"} {
+		if !IsAntigravityAnthropicModel(model) {
+			t.Errorf("IsAntigravityAnthropicModel(%q) = false, want true", model)
+		}
+		if !antigravityCreditsAvailableForModel(auth, model) {
+			t.Errorf("antigravityCreditsAvailableForModel(%q) = false, want true", model)
+		}
+	}
+	for _, model := range []string{"gemini-4-carbon-high", "gpt-5", "fable", "my-opus-model", ""} {
+		if IsAntigravityAnthropicModel(model) {
+			t.Errorf("IsAntigravityAnthropicModel(%q) = true, want false", model)
+		}
+		if antigravityCreditsAvailableForModel(auth, model) {
+			t.Errorf("antigravityCreditsAvailableForModel(%q) = true, want false", model)
+		}
+	}
+
+	manager := NewManager(nil, nil, nil)
+	manager.RegisterExecutor(&antigravityCreditsFallbackExecutor{})
+	const aliasModel = "fable-5-1"
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{{ID: aliasModel}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+	candidates, errCand := manager.findAllAntigravityCreditsCandidateAuths(context.Background(), aliasModel, cliproxyexecutor.Options{})
+	if errCand != nil {
+		t.Fatalf("findAllAntigravityCreditsCandidateAuths(%q) error = %v", aliasModel, errCand)
+	}
+	if len(candidates) != 1 || candidates[0].auth.ID != auth.ID {
+		t.Fatalf("findAllAntigravityCreditsCandidateAuths(%q) = %d candidates, want 1 (%s)", aliasModel, len(candidates), auth.ID)
+	}
+}
+
+func TestAntigravityCreditsAllowsTargetQuotaGuards(t *testing.T) {
+	now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	future := now.Add(5 * time.Minute)
+	past := now.Add(-5 * time.Minute)
+
+	const quota429Body = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`
+
+	newBaselineAuth := func() *Auth {
+		return &Auth{
+			ID:       "ag-quota-baseline",
+			Provider: "antigravity",
+			Status:   StatusActive,
+		}
+	}
+
+	newPureQuota429State := func() *ModelState {
+		return &ModelState{
+			Status:         StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: future,
+			LastError:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: quota429Body},
+			Quota: QuotaState{
+				Exceeded:      true,
+				Reason:        "quota",
+				NextRecoverAt: future,
+			},
+		}
+	}
+
+	// Prove the baseline fixture is positively eligible before mutating individual guards.
+	if !antigravityCreditsAllowsTargetQuota(newBaselineAuth(), newPureQuota429State(), now) {
+		t.Fatal("baseline pure-quota-429 fixture must be allowed by antigravityCreditsAllowsTargetQuota")
+	}
+	if !antigravityCreditsAllowsSwitchedModelState(newBaselineAuth(), newPureQuota429State(), now) {
+		t.Fatal("baseline pure-quota-429 fixture must be allowed by antigravityCreditsAllowsSwitchedModelState")
+	}
+
+	cases := []struct {
+		name  string
+		auth  *Auth
+		state *ModelState
+		want  bool
+	}{
+		{
+			name:  "nil_auth",
+			auth:  nil,
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name:  "nil_state",
+			auth:  newBaselineAuth(),
+			state: nil,
+			want:  false,
+		},
+		{
+			name: "requires_sign_in_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.RequiresSignIn = true
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_credential_retry_after_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.credentialRetryAfter = future
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_non_auth_credential_retry_after_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.nonAuthCredentialRetryAfter = future
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_auth_402_cooldown_blocks_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.LastError = &Error{HTTPStatus: http.StatusPaymentRequired, Message: "prepaid balance exhausted"}
+				a.NextRetryAfter = future
+				return a
+			}(),
+			state: newPureQuota429State(),
+			want:  false,
+		},
+		{
+			name: "active_state_402_cooldown_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.LastError = &Error{HTTPStatus: http.StatusPaymentRequired, Message: "prepaid balance exhausted"}
+				return st
+			}(),
+			want: false,
+		},
+		{
+			name: "disabled_state_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.Status = StatusDisabled
+				return st
+			}(),
+			want: false,
+		},
+		{
+			name: "active_non_capacity_cooldown_blocks_credits",
+			auth: newBaselineAuth(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.nonCapacityCooldownUntil = future
+				return st
+			}(),
+			want: false,
+		},
+		{
+			name:  "pure_quota_429_still_allows_credits",
+			auth:  newBaselineAuth(),
+			state: newPureQuota429State(),
+			want:  true,
+		},
+		{
+			name: "expired_credential_and_402_cooldowns_allow_credits",
+			auth: func() *Auth {
+				a := newBaselineAuth()
+				a.credentialRetryAfter = past
+				a.nonAuthCredentialRetryAfter = past
+				a.LastError = &Error{HTTPStatus: http.StatusPaymentRequired}
+				a.NextRetryAfter = past
+				return a
+			}(),
+			state: func() *ModelState {
+				st := newPureQuota429State()
+				st.nonCapacityCooldownUntil = past
+				return st
+			}(),
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := antigravityCreditsAllowsTargetQuota(tc.auth, tc.state, now); got != tc.want {
+				t.Fatalf("antigravityCreditsAllowsTargetQuota() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("switched_model_state_rejects_active_non_capacity_and_non_quota_cooldowns", func(t *testing.T) {
+		auth := newBaselineAuth()
+
+		nonCapState := newPureQuota429State()
+		nonCapState.nonCapacityCooldownUntil = future
+		if antigravityCreditsAllowsSwitchedModelState(auth, nonCapState, now) {
+			t.Fatal("expected switched model state with active nonCapacityCooldownUntil to be rejected")
+		}
+
+		nonQuotaState := newPureQuota429State()
+		nonQuotaState.nonQuotaCooldownUntil = future
+		if antigravityCreditsAllowsSwitchedModelState(auth, nonQuotaState, now) {
+			t.Fatal("expected switched model state with active nonQuotaCooldownUntil to be rejected")
+		}
+
+		expiredState := newPureQuota429State()
+		expiredState.nonCapacityCooldownUntil = past
+		expiredState.nonQuotaCooldownUntil = past
+		if !antigravityCreditsAllowsSwitchedModelState(auth, expiredState, now) {
+			t.Fatal("expected switched model state with pure quota 429 and expired non-capacity/non-quota cooldowns to be allowed")
+		}
+	})
 }

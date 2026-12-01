@@ -4,12 +4,12 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/thinking"
-	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/thinking/provider/codex"
-	codexopenai "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/codex/openai/chat-completions"
-	codexresponses "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/codex/openai/responses"
-	"github.com/tidwall/gjson"
+	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/codex"
+	codexopenai "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/openai/chat-completions"
+	codexresponses "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/openai/responses"
 )
 
 func TestAstraUltraTranslationAndThinking(t *testing.T) {
@@ -39,16 +39,20 @@ func TestAstraUltraTranslationAndThinking(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(tc.body)
 			var translated []byte
+			var err error
 			if tc.format == "openai" {
-				translated = codexopenai.ConvertOpenAIRequestToCodex("gpt-6-astra", body, true)
+				translated, err = codexopenai.ConvertOpenAIRequestToCodex("gpt-6-astra", body, true)
 			} else {
-				translated = codexresponses.ConvertOpenAIResponsesRequestToCodex("gpt-6-astra", body, true)
+				translated, err = codexresponses.ConvertOpenAIResponsesRequestToCodex("gpt-6-astra", body, true)
+			}
+			if err != nil {
+				t.Fatalf("convert error = %v", err)
 			}
 			applied, err := thinking.ApplyThinking(translated, tc.model, tc.format, "codex", "codex")
 			if err != nil {
 				t.Fatalf("ApplyThinking() error = %v", err)
 			}
-			if got := gjson.GetBytes(applied, "reasoning.effort").String(); got != "ultra" {
+			if got := ojson.GetBytes(applied, "reasoning.effort").String(); got != "ultra" {
 				t.Fatalf("upstream reasoning.effort = %q, want ultra", got)
 			}
 			if got := thinking.ExtractReasoningEffort(body, tc.format, tc.model); got != "ultra" {

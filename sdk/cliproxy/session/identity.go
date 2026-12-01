@@ -2,19 +2,18 @@
 package session
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 	"unicode"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v7/sdk/translator"
-	"github.com/tidwall/gjson"
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 const (
@@ -140,7 +139,7 @@ func NormalizeExplicitID(raw string) string {
 	if raw == "" || len(raw) > 256 {
 		return ""
 	}
-	return raw
+	return strings.Clone(raw)
 }
 
 // ClaudeMetadataIdentities extracts session_id, parent_session_id, and agent_id from Claude user_id metadata.
@@ -149,44 +148,72 @@ func ClaudeMetadataIdentities(payload []byte) (sessionID, parentSessionID, agent
 		return "", "", ""
 	}
 	root := util.ParseGJSONBytesNoCopy(payload)
-	userID := strings.TrimSpace(root.Get("metadata.user_id").String())
-	if userID == "" {
-		req := root.Get("request")
-		if req.Exists() && !root.Get("contents").Exists() {
-			userID = strings.TrimSpace(req.Get("metadata.user_id").String())
-		}
+	if !root.IsObject() {
+		return "", "", ""
 	}
+	var (
+		metaObj, reqObj, contentsVal ojson.Result
+		gotMeta, gotReq, gotContents bool
+	)
+	root.ForEach(func(k, v ojson.Result) bool {
+		switch k.Str {
+		case "metadata":
+			if !gotMeta {
+				metaObj = v
+				gotMeta = true
+			}
+		case "request":
+			if !gotReq {
+				reqObj = v
+				gotReq = true
+			}
+		case "contents":
+			if !gotContents {
+				contentsVal = v
+				gotContents = true
+			}
+		}
+		return !(gotMeta && gotReq && gotContents)
+	})
+	userID := strings.TrimSpace(getFirstWinsObjectField(metaObj, "user_id").String())
+	if userID == "" && gotReq && !contentsVal.Exists() {
+		userID = strings.TrimSpace(getFirstWinsJSONPath(reqObj, "metadata", "user_id").String())
+	}
+	return parseClaudeMetadataIdentities(userID, metaObj)
+}
+
+func parseClaudeMetadataIdentities(userID string, metaObj ojson.Result) (sessionID, parentSessionID, agentID string) {
 	if userID == "" {
 		return "", "", ""
 	}
 	if strings.HasPrefix(userID, "{") {
-		parsed := gjson.Parse(userID)
-		sessionID = NormalizeExplicitID(parsed.Get("session_id").String())
-		parentSessionID = NormalizeExplicitID(parsed.Get("parent_session_id").String())
+		parsed := ojson.Parse(userID)
+		sessionID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "session_id").String())
+		parentSessionID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "parent_session_id").String())
 		if parentSessionID == "" {
-			parentSessionID = NormalizeExplicitID(parsed.Get("parent_agent_id").String())
+			parentSessionID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "parent_agent_id").String())
 		}
 		if parentSessionID == "" {
-			parentSessionID = NormalizeExplicitID(parsed.Get("parent_id").String())
+			parentSessionID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "parent_id").String())
 		}
-		agentID = NormalizeExplicitID(parsed.Get("agent_id").String())
+		agentID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "agent_id").String())
 		if agentID == "" {
-			agentID = NormalizeExplicitID(parsed.Get("subagent_id").String())
+			agentID = NormalizeExplicitID(getFirstWinsObjectField(parsed, "subagent_id").String())
 		}
 		return sessionID, parentSessionID, agentID
 	}
 	if matches := legacyClaudeSessionPattern.FindStringSubmatch(userID); len(matches) >= 2 {
 		sid := NormalizeExplicitID(matches[1])
-		pAgent := NormalizeExplicitID(root.Get("metadata.parent_agent_id").String())
+		pAgent := NormalizeExplicitID(getFirstWinsObjectField(metaObj, "parent_agent_id").String())
 		if pAgent == "" {
-			pAgent = NormalizeExplicitID(root.Get("metadata.parent_session_id").String())
+			pAgent = NormalizeExplicitID(getFirstWinsObjectField(metaObj, "parent_session_id").String())
 		}
 		if pAgent == "" {
-			pAgent = NormalizeExplicitID(root.Get("metadata.parent_id").String())
+			pAgent = NormalizeExplicitID(getFirstWinsObjectField(metaObj, "parent_id").String())
 		}
-		ag := NormalizeExplicitID(root.Get("metadata.agent_id").String())
+		ag := NormalizeExplicitID(getFirstWinsObjectField(metaObj, "agent_id").String())
 		if ag == "" {
-			ag = NormalizeExplicitID(root.Get("metadata.subagent_id").String())
+			ag = NormalizeExplicitID(getFirstWinsObjectField(metaObj, "subagent_id").String())
 		}
 		return sid, pAgent, ag
 	}
@@ -227,10 +254,13 @@ func DerivedID(metadata map[string]any) string {
 }
 
 // Enrich derives a session identity once and places it in both request and option metadata.
+// When opts.OriginalRequest is unset, it shares req.Payload as the read-only original request
+// baseline to avoid multi-megabyte allocations on large payloads. Callers that mutate req.Payload
+// in-place after Enrich must explicitly provide an independent opts.OriginalRequest.
 func Enrich(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Request, cliproxyexecutor.Options) {
 	payload := opts.OriginalRequest
 	if len(payload) == 0 && len(req.Payload) > 0 {
-		opts.OriginalRequest = bytes.Clone(req.Payload)
+		opts.OriginalRequest = req.Payload
 		payload = opts.OriginalRequest
 	}
 	executionID := firstNormalizedMetadataID(cliproxyexecutor.ExecutionSessionMetadataKey, opts.Metadata, req.Metadata)
@@ -385,12 +415,12 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 	}
 	// Parsing without copying matters here: this runs on every request and the
 	// payload can be multiple megabytes.
-	root := util.ParseGJSONBytesNoCopy(payload)
+	root := newSessionObject(util.ParseGJSONBytesNoCopy(payload))
 	reqRoot := root
 	req := root.Get("request")
 	hasNestedReq := req.Exists() && !root.Get("contents").Exists()
 	if hasNestedReq {
-		reqRoot = req
+		reqRoot = newSessionObject(req)
 	}
 	for _, path := range []string{
 		"session_id",
@@ -444,6 +474,7 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 		"extra_body.task_id",
 		"extra_body.parent_id",
 		"extra_body.parent_task_id",
+		"labels.cascade_id",
 	} {
 		if NormalizeExplicitID(root.Get(path).String()) != "" {
 			return true
@@ -469,7 +500,7 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 	if NormalizeExplicitID(conversation.Get("id").String()) != "" {
 		return true
 	}
-	return conversation.Type == gjson.String && NormalizeExplicitID(conversation.String()) != ""
+	return conversation.Type == ojson.String && NormalizeExplicitID(conversation.String()) != ""
 }
 
 func headerValue(headers map[string][]string, name string) string {
